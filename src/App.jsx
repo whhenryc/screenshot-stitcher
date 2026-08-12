@@ -53,16 +53,82 @@ function findOverlap(a, b, width) {
   return { overlap: bestOverlap, confident: bestScore < 22, score: bestScore };
 }
 
+// Screenshots often carry inconsistent page/browser margins around the actual
+// post card (different window widths, zoom levels, crop tools). Scaling raw
+// images to a common width without removing that margin first misaligns and
+// re-scales the real content differently per image, which is what caused the
+// ghosting. So: estimate each image's own background color from its border,
+// find the true content bounding box, crop to it, THEN normalize width.
+function estimateBackground(data, w, h) {
+  const counts = new Map();
+  const border = 5;
+  const add = (x, y) => {
+    const i = (y * w + x) * 4;
+    const key = ((data[i] >> 2) << 12) | ((data[i + 1] >> 2) << 6) | (data[i + 2] >> 2);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  };
+  for (let x = 0; x < w; x++) { add(x, 0); add(x, h - 1); }
+  for (let y = 0; y < h; y++) { add(0, y); add(w - 1, y); }
+  let bestKey = 0, bestCount = -1;
+  for (const [k, c] of counts) if (c > bestCount) { bestCount = c; bestKey = k; }
+  return [((bestKey >> 12) & 0x3f) << 2, ((bestKey >> 6) & 0x3f) << 2, (bestKey & 0x3f) << 2];
+}
+
+function contentBBox(data, w, h, bg, tol = 14, frac = 0.03) {
+  const step = Math.max(1, Math.floor(Math.sqrt((w * h) / 500000)));
+  const colHits = new Array(w).fill(0);
+  const rowHits = new Array(h).fill(0);
+  let sampledRows = 0;
+  for (let y = 0; y < h; y += step) {
+    sampledRows++;
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const d = Math.abs(data[i] - bg[0]) + Math.abs(data[i + 1] - bg[1]) + Math.abs(data[i + 2] - bg[2]);
+      if (d > tol) { colHits[x]++; rowHits[y]++; }
+    }
+  }
+  const sampledCols = Math.ceil(w / step);
+  let x0 = 0, x1 = w - 1, y0 = 0, y1 = h - 1;
+  while (x0 < w && colHits[x0] / sampledRows < frac) x0 += step;
+  while (x1 > x0 && colHits[x1] / sampledRows < frac) x1 -= step;
+  while (y0 < h && rowHits[y0] / sampledCols < frac) y0 += step;
+  while (y1 > y0 && rowHits[y1] / sampledCols < frac) y1 -= step;
+  if (x1 <= x0 || y1 <= y0) return { x0: 0, y0: 0, x1: w - 1, y1: h - 1 };
+  return { x0, y0, x1: Math.min(w - 1, x1), y1: Math.min(h - 1, y1) };
+}
+
+function autoCrop(fullCanvas) {
+  const w = fullCanvas.width, h = fullCanvas.height;
+  const ctx = fullCanvas.getContext("2d");
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const bg = estimateBackground(data, w, h);
+  const { x0, y0, x1, y1 } = contentBBox(data, w, h, bg);
+  const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+  if (cw === w && ch === h) return fullCanvas;
+  const out = document.createElement("canvas");
+  out.width = cw;
+  out.height = ch;
+  out.getContext("2d").drawImage(fullCanvas, x0, y0, cw, ch, 0, 0, cw, ch);
+  return out;
+}
+
 function prepare(raw) {
-  const targetWidth = Math.min(...raw.map((r) => r.img.naturalWidth));
-  return raw.map((r) => {
-    const scale = targetWidth / r.img.naturalWidth;
-    const h = Math.max(1, Math.round(r.img.naturalHeight * scale));
+  const cropped = raw.map((r) => {
+    const full = document.createElement("canvas");
+    full.width = r.img.naturalWidth;
+    full.height = r.img.naturalHeight;
+    full.getContext("2d").drawImage(r.img, 0, 0);
+    return { ...r, croppedCanvas: autoCrop(full) };
+  });
+  const targetWidth = Math.min(...cropped.map((r) => r.croppedCanvas.width));
+  return cropped.map((r) => {
+    const scale = targetWidth / r.croppedCanvas.width;
+    const h = Math.max(1, Math.round(r.croppedCanvas.height * scale));
     const canvas = document.createElement("canvas");
     canvas.width = targetWidth;
     canvas.height = h;
     const ctx = canvas.getContext("2d");
-    ctx.drawImage(r.img, 0, 0, targetWidth, h);
+    ctx.drawImage(r.croppedCanvas, 0, 0, targetWidth, h);
     return { ...r, canvas, width: targetWidth, height: h, imageData: ctx.getImageData(0, 0, targetWidth, h) };
   });
 }
@@ -191,7 +257,7 @@ export default function App() {
           <div className="text-xs tracking-widest uppercase mb-2" style={{ color: DIM }}>接合工具</div>
           <h1 className="display text-3xl md:text-4xl mb-2" style={{ color: PAPER }}>截圖縫合</h1>
           <p className="text-sm leading-relaxed" style={{ color: DIM }}>
-            上傳同一個 post 拆開嚟嘅幾張截圖，會自動搵出重疊部分，接埋做一張完整記錄圖。
+            上傳同一個 post 拆開嚟嘅幾張截圖，會自動裁走每張圖唔一致嘅頁面邊框，對齊內容之後搵出重疊部分，接埋做一張完整記錄圖。
           </p>
         </div>
 
